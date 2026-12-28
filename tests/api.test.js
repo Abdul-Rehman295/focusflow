@@ -1,30 +1,44 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFileSync, readdirSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
-import { createApp } from '../server/app.js';
+import { PGlite } from '@electric-sql/pglite';
+import { createApi } from '../server/app.js';
 
-const dir = mkdtempSync(join(tmpdir(), 'focusflow-'));
-const databasePath = join(dir, 'test.db');
-let server;
-let base;
+// PGlite is Postgres running inside this process, so tests need no database server.
+const migrations = new URL('../netlify/database/migrations/', import.meta.url);
+const base = 'https://focusflow.test';
+let pg;
+let pool;
+let api;
 
-const listen = async (options) => {
-  const app = createApp({ databasePath, authLimit: 50, ...options });
-  await new Promise((resolve) => app.listen(0, '127.0.0.1', resolve));
-  return [app, `http://127.0.0.1:${app.address().port}`];
-};
-const close = (app) => new Promise((resolve) => { app.closeAllConnections(); app.close(resolve); });
+// PGlite has one connection; like a real pool, hand it to one user at a time.
+function singleConnectionPool() {
+  let tail = Promise.resolve();
+  const connect = async () => {
+    const previous = tail;
+    let release;
+    tail = new Promise((resolve) => { release = resolve; });
+    await previous;
+    return { query: (text, params) => pg.query(text, params), release };
+  };
+  return {
+    connect,
+    async query(text, params) {
+      const connection = await connect();
+      try { return await connection.query(text, params); } finally { connection.release(); }
+    },
+  };
+}
+const start = (options) => { api = createApi({ pool, authLimit: 50, ...options }); };
 
 function client() {
   let cookie = '';
   return async (method, path, body, headers = {}) => {
-    const response = await fetch(base + path, {
+    const response = await api(new Request(base + path, {
       method,
       headers: { ...(method === 'GET' ? {} : { 'Content-Type': 'application/json' }), cookie, ...headers },
       body: method === 'GET' ? undefined : JSON.stringify(body ?? {}),
-    });
+    }), { ip: '127.0.0.1' });
     const set = response.headers.get('set-cookie');
     if (set) cookie = set.split(';')[0];
     return { status: response.status, headers: response.headers, body: await response.json().catch(() => null) };
@@ -34,8 +48,13 @@ function client() {
 const task = (title) => ({ listId: 'l1', title });
 const put = (id, data, collection = 'tasks') => ({ op: 'put', collection, id, data });
 
-before(async () => { [server, base] = await listen(); });
-after(async () => { await close(server); rmSync(dir, { recursive: true, force: true }); });
+before(async () => {
+  pg = await PGlite.create();
+  for (const file of readdirSync(migrations).sort()) await pg.exec(readFileSync(new URL(file, migrations), 'utf8'));
+  pool = singleConnectionPool();
+  start();
+});
+after(() => pg.close());
 
 describe('accounts', () => {
   const alice = client();
@@ -48,7 +67,7 @@ describe('accounts', () => {
   it('registers with a secure cookie and never returns the password hash', async () => {
     const r = await alice('POST', '/api/auth/register', { name: 'Alice', email: 'Alice@example.com', password: 'correct horse' });
     assert.equal(r.status, 201);
-    assert.match(r.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
+    assert.match(r.headers.get('set-cookie'), /HttpOnly; SameSite=Strict;.*; Secure/);
     assert.equal(r.body.email, 'alice@example.com');
     assert.ok(!JSON.stringify(r.body).includes('hash'));
   });
@@ -85,6 +104,20 @@ describe('data', () => {
     await alice('POST', '/api/batch', { ops: [put('t1', task('First, edited')), { op: 'delete', collection: 'tasks', id: 't2' }] });
     const { body } = await alice('GET', '/api/data');
     assert.deepEqual(body.tasks.map((t) => t.title), ['First, edited']);
+  });
+
+  it('applies repeated changes to one record in order', async () => {
+    const del = { op: 'delete', collection: 'tasks', id: 't9' };
+    await alice('POST', '/api/batch', { ops: [put('t9', task('a')), del, put('t9', task('b')), put('t9', task('c'))] });
+    assert.equal((await alice('GET', '/api/data')).body.tasks.find((t) => t.id === 't9').title, 'c');
+    await alice('POST', '/api/batch', { ops: [put('t9', task('d')), del] });
+    assert.equal((await alice('GET', '/api/data')).body.tasks.length, 1);
+  });
+
+  it('keeps every setting when changes arrive together', async () => {
+    await Promise.all([alice('PATCH', '/api/me', { prefs: { goalMins: 60 } }), alice('PATCH', '/api/me', { prefs: { goalTasks: 9 } })]);
+    const { prefs } = (await alice('GET', '/api/me')).body;
+    assert.deepEqual([prefs.goalMins, prefs.goalTasks], [60, 9]);
   });
 
   it('keeps each user’s records private, even when ids collide', async () => {
@@ -127,8 +160,7 @@ describe('data', () => {
   });
 
   it('keeps data after a server restart', async () => {
-    await close(server);
-    [server, base] = await listen();
+    start();
     assert.equal((await alice('GET', '/api/data')).body.tasks[0].title, 'First, edited');
   });
 
@@ -150,26 +182,16 @@ describe('data', () => {
 });
 
 describe('server hardening', () => {
-  it('serves the app but nothing outside public/', async () => {
-    assert.equal((await fetch(`${base}/`)).status, 200);
-    for (const path of ['/..%2fpackage.json', '/%2e%2e/server/app.js', '/..%2fdata%2ffocusflow.db']) {
-      assert.equal((await fetch(base + path)).status, 404, path);
-    }
-    assert.match((await fetch(`${base}/`)).headers.get('content-security-policy'), /default-src 'self'/);
-  });
-
   it('limits repeated password guesses', async () => {
-    await close(server);
-    [server, base] = await listen({ authLimit: 3 });
+    start({ authLimit: 3 });
     const guess = client();
     const codes = [];
-    for (let i = 0; i < 5; i += 1) codes.push((await guess('POST', '/api/auth/login', { email: 'alice@example.com', password: 'bad' })).status);
+    for (let i = 0; i < 5; i += 1) codes.push((await guess('POST', '/api/auth/login', { email: 'guessed@example.com', password: 'bad' })).status);
     assert.deepEqual(codes, [401, 401, 401, 429, 429]);
   });
 
   it('can turn sign-up off', async () => {
-    await close(server);
-    [server, base] = await listen({ allowSignup: false });
+    start({ allowSignup: false });
     const r = await client()('POST', '/api/auth/register', { name: 'z', email: 'z@example.com', password: 'password123' });
     assert.equal(r.status, 403);
   });

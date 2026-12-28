@@ -1,31 +1,15 @@
-// HTTP server: JSON API plus static files. No third-party runtime dependencies.
-import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { extname, join, normalize, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+// JSON API. Takes a web Request, returns a web Response; netlify/functions/api.mjs connects it to Netlify.
 import {
   SESSION_DAYS, createSession, destroySession, hashPassword, rateLimiter, userForToken, verifyPassword,
 } from './auth.js';
-import { openDatabase, transaction } from './db.js';
+import { transaction } from './db.js';
 import {
   COLLECTIONS, DEFAULT_PREFS, Invalid, cleanAvatar, cleanEmail, cleanName, cleanOp, cleanPassword, cleanPrefs,
 } from './schema.js';
 
-const PUBLIC = fileURLToPath(new URL('../public', import.meta.url));
-const TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.woff2': 'font/woff2',
-};
-const HEADERS = {
-  'Content-Security-Policy':
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'same-origin',
-};
 const MAX_RECORDS = 20000;
+const MAX_IMPORT = 5.5 * 1024 * 1024; // Netlify Functions accept request bodies up to 6 MB
+const UNIQUE_VIOLATION = '23505';
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -34,17 +18,23 @@ class HttpError extends Error {
   }
 }
 
-function send(res, status, body, extra = {}) {
-  res.writeHead(status, {
-    ...HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...extra,
+function send(status, body, extra = {}) {
+  // Streamed, because Netlify caps buffered responses at 6 MB and a full account can be larger.
+  return new Response(new Blob([JSON.stringify(body)]).stream(), {
+    status,
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...extra,
+    },
   });
-  res.end(JSON.stringify(body));
 }
 
 async function readJson(req, limit) {
   const chunks = [];
   let size = 0;
-  for await (const chunk of req) {
+  for await (const chunk of req.body ?? []) {
     size += chunk.length;
     if (size > limit) throw new HttpError(413, 'Request is too large');
     chunks.push(chunk);
@@ -56,139 +46,165 @@ async function readJson(req, limit) {
   throw new HttpError(400, 'Body must be a JSON object');
 }
 
-const cookie = (req, name) => (req.headers.cookie ?? '')
+const cookie = (req, name) => (req.headers.get('cookie') ?? '')
   .split(';').map((c) => c.trim().split('='))
   .find(([k]) => k === name)?.[1];
 
-export function createApp({
-  databasePath = ':memory:', secureCookies = false, trustProxy = false, allowSignup = true, authLimit = 10,
-} = {}) {
-  const db = openDatabase(databasePath);
-  const limit = rateLimiter(authLimit, 15 * 60 * 1000);
+export function createApi({ pool, allowSignup = true, authLimit = 10 }) {
+  const limit = rateLimiter(pool, authLimit, 15 * 60 * 1000);
 
-  const sessionCookie = (token, maxAge) => `ff_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secureCookies ? '; Secure' : ''}`;
-  const signedIn = (userId) => ({ 'Set-Cookie': sessionCookie(createSession(db, userId), SESSION_DAYS * 86400) });
+  const sessionCookie = (req, token, maxAge) => `ff_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${req.url.startsWith('https:') ? '; Secure' : ''}`;
+  const signedIn = async (req, userId, db = pool) => ({
+    'Set-Cookie': sessionCookie(req, await createSession(db, userId), SESSION_DAYS * 86400),
+  });
+  const signedOut = (req) => ({ 'Set-Cookie': sessionCookie(req, '', 0) });
 
   const prefsOf = (user) => ({ ...DEFAULT_PREFS, ...JSON.parse(user.prefs) });
   const profile = (user) => ({
-    email: user.email, name: user.name, avatar: user.avatar, createdAt: user.created_at, prefs: prefsOf(user),
+    email: user.email, name: user.name, avatar: user.avatar, createdAt: Number(user.created_at), prefs: prefsOf(user),
   });
-  const userById = (id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id);
 
-  function allData(userId) {
+  async function allData(userId) {
     const data = Object.fromEntries(Object.keys(COLLECTIONS).map((c) => [c, []]));
-    for (const row of db.prepare('SELECT collection, id, data FROM records WHERE user_id = ?').all(userId)) {
-      data[row.collection]?.push({ ...JSON.parse(row.data), id: row.id });
-    }
+    const { rows } = await pool.query('SELECT collection, id, data FROM records WHERE user_id = $1 ORDER BY collection, id', [userId]);
+    for (const row of rows) data[row.collection]?.push({ ...JSON.parse(row.data), id: row.id });
     return data;
   }
 
   // Every statement is scoped by the signed-in user's id, never by anything the client sends.
-  function applyOps(userId, ops) {
-    const put = db.prepare(`INSERT INTO records (user_id, collection, id, data, updated_at) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (user_id, collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`);
-    const del = db.prepare('DELETE FROM records WHERE user_id = ? AND collection = ? AND id = ?');
-    for (const op of ops) {
-      if (op.op === 'put') put.run(userId, op.collection, op.id, JSON.stringify(op.data), Date.now());
-      else del.run(userId, op.collection, op.id);
+  async function applyOps(db, userId, ops) {
+    // The last operation on a record wins, so the batch becomes one upsert and one delete.
+    const final = [...new Map(ops.map((op) => [`${op.collection}/${op.id}`, op])).values()];
+    const puts = final.filter((op) => op.op === 'put');
+    const deletes = final.filter((op) => op.op === 'delete');
+    const columns = (list) => [list.map((op) => op.collection), list.map((op) => op.id)];
+    if (puts.length) {
+      await db.query(`INSERT INTO records (user_id, collection, id, data, updated_at)
+        SELECT $1::int, t.collection, t.id, t.data, $2::bigint
+        FROM unnest($3::text[], $4::text[], $5::text[]) AS t(collection, id, data)
+        ON CONFLICT (user_id, collection, id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`,
+      [userId, Date.now(), ...columns(puts), puts.map((op) => JSON.stringify(op.data))]);
     }
-    const { n } = db.prepare('SELECT COUNT(*) AS n FROM records WHERE user_id = ?').get(userId);
-    if (n > MAX_RECORDS) throw new HttpError(413, 'Account storage limit reached');
+    if (deletes.length) {
+      await db.query(`DELETE FROM records r USING unnest($2::text[], $3::text[]) AS t(collection, id)
+        WHERE r.user_id = $1 AND r.collection = t.collection AND r.id = t.id`, [userId, ...columns(deletes)]);
+    }
+    const { rows } = await db.query('SELECT COUNT(*) AS n FROM records WHERE user_id = $1', [userId]);
+    if (Number(rows[0].n) > MAX_RECORDS) throw new HttpError(413, 'Account storage limit reached');
   }
 
-  const throttle = (req, email) => {
-    const ip = (trustProxy && req.headers['x-forwarded-for']?.split(',').at(-1).trim()) || req.socket.remoteAddress;
-    if (!limit(`${ip}|${email}`)) throw new HttpError(429, 'Too many attempts. Wait 15 minutes and try again.');
+  // Writes from one account take turns, so two devices cannot deadlock or lose each other's settings.
+  const lockUser = async (db, id) => {
+    const { rows } = await db.query('SELECT * FROM users WHERE id = $1 FOR UPDATE', [id]);
+    if (!rows[0]) throw new HttpError(401, 'Please sign in');
+    return rows[0];
+  };
+
+  const throttle = async (ip, key) => {
+    if (!(await limit(`${ip}|${key}`))) throw new HttpError(429, 'Too many attempts. Wait 15 minutes and try again.');
   };
 
   const publicRoutes = {
-    'GET /api/config': (req, res) => send(res, 200, { allowSignup }),
+    'GET /api/config': () => send(200, { allowSignup }),
 
-    'POST /api/auth/register': async (req, res) => {
+    'POST /api/auth/register': async (req, { ip }) => {
       if (!allowSignup) throw new HttpError(403, 'Sign-up is turned off on this server');
       const body = await readJson(req, 4096);
       const email = cleanEmail(body.email);
       const name = cleanName(body.name);
       const password = cleanPassword(body.password);
-      throttle(req, 'register');
+      await throttle(ip, 'register');
       const hash = await hashPassword(password);
-      let id;
+      let user;
       try {
-        id = db.prepare('INSERT INTO users (email, pass_hash, name, created_at) VALUES (?, ?, ?, ?)')
-          .run(email, hash, name, Date.now()).lastInsertRowid;
+        ({ rows: [user] } = await pool.query(
+          'INSERT INTO users (email, pass_hash, name, created_at) VALUES ($1, $2, $3, $4) RETURNING *',
+          [email, hash, name, Date.now()],
+        ));
       } catch (error) {
-        if (String(error.message).includes('UNIQUE')) throw new HttpError(409, 'An account with this email already exists');
+        if (error.code === UNIQUE_VIOLATION) throw new HttpError(409, 'An account with this email already exists');
         throw error;
       }
-      send(res, 201, profile(userById(id)), signedIn(id));
+      return send(201, profile(user), await signedIn(req, user.id));
     },
 
-    'POST /api/auth/login': async (req, res) => {
+    'POST /api/auth/login': async (req, { ip }) => {
       const body = await readJson(req, 4096);
       const email = cleanEmail(body.email);
-      throttle(req, email);
-      const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+      await throttle(ip, email);
+      const { rows: [user] } = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
       const password = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
       // Hash even for unknown emails so response time does not reveal which accounts exist.
       const ok = user ? await verifyPassword(password, user.pass_hash) : (await hashPassword(password), false);
       if (!ok) throw new HttpError(401, 'Wrong email or password');
-      send(res, 200, profile(user), signedIn(user.id));
+      return send(200, profile(user), await signedIn(req, user.id));
     },
 
-    'POST /api/auth/logout': (req, res) => {
-      destroySession(db, cookie(req, 'ff_session'));
-      send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie('', 0) });
+    'POST /api/auth/logout': async (req) => {
+      await destroySession(pool, cookie(req, 'ff_session'));
+      return send(200, { ok: true }, signedOut(req));
     },
   };
 
   const privateRoutes = {
-    'GET /api/me': (req, res, user) => send(res, 200, profile(user)),
+    'GET /api/me': (req, { user }) => send(200, profile(user)),
 
-    'PATCH /api/me': async (req, res, user) => {
+    'PATCH /api/me': async (req, { user }) => {
       const body = await readJson(req, 65536);
-      const name = body.name === undefined ? user.name : cleanName(body.name);
-      const avatar = body.avatar === undefined ? user.avatar : cleanAvatar(body.avatar);
+      const name = body.name === undefined ? undefined : cleanName(body.name);
+      const avatar = body.avatar === undefined ? undefined : cleanAvatar(body.avatar);
       const patch = body.prefs === undefined ? {} : cleanPrefs(body.prefs);
-      const prefs = JSON.stringify({ ...JSON.parse(userById(user.id).prefs), ...patch });
-      db.prepare('UPDATE users SET name = ?, avatar = ?, prefs = ? WHERE id = ?').run(name, avatar, prefs, user.id);
-      send(res, 200, profile(userById(user.id)));
+      const updated = await transaction(pool, async (db) => {
+        const current = await lockUser(db, user.id);
+        const prefs = JSON.stringify({ ...JSON.parse(current.prefs), ...patch });
+        const { rows } = await db.query('UPDATE users SET name = $1, avatar = $2, prefs = $3 WHERE id = $4 RETURNING *',
+          [name ?? current.name, avatar ?? current.avatar, prefs, user.id]);
+        return rows[0];
+      });
+      return send(200, profile(updated));
     },
 
-    'POST /api/me/password': async (req, res, user) => {
+    'POST /api/me/password': async (req, { user, ip }) => {
       const body = await readJson(req, 4096);
-      throttle(req, `password:${user.id}`);
+      await throttle(ip, `password:${user.id}`);
       if (!(await verifyPassword(String(body.current ?? ''), user.pass_hash))) throw new HttpError(403, 'Current password is wrong');
       const hash = await hashPassword(cleanPassword(body.next));
-      db.prepare('UPDATE users SET pass_hash = ? WHERE id = ?').run(hash, user.id);
-      db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(user.id); // sign out other devices
-      send(res, 200, { ok: true }, signedIn(user.id));
+      const headers = await transaction(pool, async (db) => {
+        await db.query('UPDATE users SET pass_hash = $1 WHERE id = $2', [hash, user.id]);
+        await db.query('DELETE FROM auth_sessions WHERE user_id = $1', [user.id]); // sign out other devices
+        return signedIn(req, user.id, db);
+      });
+      return send(200, { ok: true }, headers);
     },
 
-    'DELETE /api/me': async (req, res, user) => {
+    'DELETE /api/me': async (req, { user, ip }) => {
       const body = await readJson(req, 4096);
-      throttle(req, `password:${user.id}`);
+      await throttle(ip, `password:${user.id}`);
       if (!(await verifyPassword(String(body.password ?? ''), user.pass_hash))) throw new HttpError(403, 'Password is wrong');
-      db.prepare('DELETE FROM users WHERE id = ?').run(user.id); // sessions and records cascade
-      send(res, 200, { ok: true }, { 'Set-Cookie': sessionCookie('', 0) });
+      await pool.query('DELETE FROM users WHERE id = $1', [user.id]); // sessions and records cascade
+      return send(200, { ok: true }, signedOut(req));
     },
 
-    'GET /api/data': (req, res, user) => send(res, 200, allData(user.id)),
+    'GET /api/data': async (req, { user }) => send(200, await allData(user.id)),
 
-    'POST /api/batch': async (req, res, user) => {
+    'POST /api/batch': async (req, { user }) => {
       const { ops } = await readJson(req, 2 * 1024 * 1024);
       if (!Array.isArray(ops) || ops.length > 500) throw new HttpError(400, 'Send between 0 and 500 operations');
       const clean = ops.map(cleanOp);
-      transaction(db, () => applyOps(user.id, clean));
-      send(res, 200, { ok: true });
+      await transaction(pool, async (db) => {
+        await lockUser(db, user.id);
+        await applyOps(db, user.id, clean);
+      });
+      return send(200, { ok: true });
     },
 
-    'GET /api/export': (req, res, user) => send(res, 200, {
-      app: 'focusflow', version: 1, exportedAt: new Date().toISOString(), prefs: prefsOf(user), data: allData(user.id),
+    'GET /api/export': async (req, { user }) => send(200, {
+      app: 'focusflow', version: 1, exportedAt: new Date().toISOString(), prefs: prefsOf(user), data: await allData(user.id),
     }, { 'Content-Disposition': 'attachment; filename="focusflow-backup.json"' }),
 
     // Replaces the signed-in user's data with a backup. All or nothing.
-    'POST /api/import': async (req, res, user) => {
-      const body = await readJson(req, 10 * 1024 * 1024);
+    'POST /api/import': async (req, { user }) => {
+      const body = await readJson(req, MAX_IMPORT);
       if (body.app !== 'focusflow' || body.version !== 1 || !body.data) throw new HttpError(400, 'This is not a FocusFlow backup');
       const ops = [];
       for (const collection of Object.keys(COLLECTIONS)) {
@@ -199,54 +215,41 @@ export function createApp({
       const prefs = cleanPrefs(body.prefs ?? {});
       prefs.timer = null;
       prefs.onboarded = true;
-      transaction(db, () => {
-        db.prepare('DELETE FROM records WHERE user_id = ?').run(user.id);
-        applyOps(user.id, ops);
-        db.prepare('UPDATE users SET prefs = ? WHERE id = ?').run(JSON.stringify(prefs), user.id);
+      await transaction(pool, async (db) => {
+        await lockUser(db, user.id);
+        await db.query('DELETE FROM records WHERE user_id = $1', [user.id]);
+        await applyOps(db, user.id, ops);
+        await db.query('UPDATE users SET prefs = $1 WHERE id = $2', [JSON.stringify(prefs), user.id]);
       });
-      send(res, 200, { imported: ops.length });
+      return send(200, { imported: ops.length });
     },
   };
 
-  async function serveStatic(req, res, pathname) {
-    if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-    const file = normalize(join(PUBLIC, pathname === '/' ? 'index.html' : pathname));
-    if (!file.startsWith(PUBLIC + sep) || !TYPES[extname(file)]) throw new HttpError(404, 'Not found');
-    let body;
-    try { body = await readFile(file); } catch { throw new HttpError(404, 'Not found'); }
-    res.writeHead(200, { ...HEADERS, 'Content-Type': TYPES[extname(file)], 'Cache-Control': 'no-cache' });
-    res.end(req.method === 'HEAD' ? undefined : body);
-  }
-
-  async function handle(req, res) {
-    const { pathname } = new URL(req.url, 'http://localhost');
-    if (!pathname.startsWith('/api/')) return serveStatic(req, res, decodeURIComponent(pathname));
+  async function handle(req, ip) {
+    const url = new URL(req.url);
 
     // Cross-site request forgery: SameSite cookie, plus JSON-only writes from our own origin.
     if (req.method !== 'GET') {
-      if (!req.headers['content-type']?.startsWith('application/json')) throw new HttpError(415, 'Send JSON');
-      const { origin } = req.headers;
-      if (origin && URL.parse(origin)?.host !== req.headers.host) throw new HttpError(403, 'Cross-origin request refused');
+      if (!req.headers.get('content-type')?.startsWith('application/json')) throw new HttpError(415, 'Send JSON');
+      const origin = req.headers.get('origin');
+      if (origin && URL.parse(origin)?.host !== url.host) throw new HttpError(403, 'Cross-origin request refused');
     }
 
-    const route = `${req.method} ${pathname}`;
-    if (Object.hasOwn(publicRoutes, route)) return publicRoutes[route](req, res);
-    const user = userForToken(db, cookie(req, 'ff_session'));
+    const route = `${req.method} ${url.pathname}`;
+    if (Object.hasOwn(publicRoutes, route)) return publicRoutes[route](req, { ip });
+    const user = await userForToken(pool, cookie(req, 'ff_session'));
     if (!user) throw new HttpError(401, 'Please sign in');
-    if (Object.hasOwn(privateRoutes, route)) return privateRoutes[route](req, res, user);
+    if (Object.hasOwn(privateRoutes, route)) return privateRoutes[route](req, { ip, user });
     throw new HttpError(404, 'Not found');
   }
 
-  const server = createServer(async (req, res) => {
+  return async (req, { ip = 'unknown' } = {}) => {
     try {
-      await handle(req, res);
+      return await handle(req, ip);
     } catch (error) {
-      const status = error instanceof Invalid ? 400 : error.status ?? (error instanceof URIError ? 400 : 500);
+      const status = error instanceof Invalid ? 400 : error instanceof HttpError ? error.status : 500;
       if (status === 500) console.error(error);
-      if (!res.headersSent) send(res, status, { error: status === 500 ? 'Something went wrong' : error.message });
-      else res.end();
+      return send(status, { error: status === 500 ? 'Something went wrong' : error.message });
     }
-  });
-  server.on('close', () => db.close());
-  return server;
+  };
 }

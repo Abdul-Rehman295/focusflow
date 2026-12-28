@@ -5,11 +5,17 @@
   "type": "module",
   "license": "MIT",
   "private": true,
-  "engines": { "node": ">=22.13" },
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
-    "start": "node --env-file-if-exists=.env server/index.js",
-    "dev": "node --env-file-if-exists=.env --watch server/index.js",
-    "test": "node --test tests/*.test.js",
-    "backup": "node --env-file-if-exists=.env scripts/backup.js"
+    "start": "netlify dev",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "@netlify/database": "^2.0.6"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.2.17"
   }
 }

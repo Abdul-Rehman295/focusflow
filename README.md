@@ -2,7 +2,7 @@
 
 **Make Every Day Count.**
 
-A multi-user dashboard for tasks, habits, goals and focus time. Each person has a private account. It runs on your own machine or server, with no paid services and no runtime packages to install.
+A multi-user dashboard for tasks, habits, goals and focus time. Each person has a private account. It runs on Netlify: static pages, one function for the API, and Netlify Database for storage.
 
 ## Features
 
@@ -54,8 +54,8 @@ More: [sign in](docs/screenshots/sign-in.png), [focus](docs/screenshots/focus.pn
 | Part | Choice |
 |---|---|
 | Frontend | HTML, CSS, JavaScript modules; no build step |
-| Server | Node.js `http` module, JSON API |
-| Database | SQLite through Node's built-in `node:sqlite` |
+| Server | Netlify Function, JSON API |
+| Database | Netlify Database (Postgres) |
 | Passwords | scrypt with a per-user salt |
 | Drag and drop | [SortableJS](https://github.com/SortableJS/Sortable) (MIT), bundled |
 | Font | Work Sans (OFL), bundled |
@@ -64,10 +64,9 @@ More: [sign in](docs/screenshots/sign-in.png), [focus](docs/screenshots/focus.pn
 
 ```
 server/
-  index.js     reads configuration and starts the server
-  app.js       routes, security checks, static files
+  app.js       routes and security checks
   auth.js      password hashing, sessions, rate limiting
-  db.js        database tables
+  db.js        transactions
   schema.js    data models and validation
 public/
   index.html
@@ -80,53 +79,56 @@ public/
     ui.js        shared interface helpers
     views/       one file per area of the app
   vendor/        bundled library and font
-scripts/backup.js
+netlify/
+  functions/api.mjs      runs the API on Netlify
+  database/migrations/   database tables
+netlify.toml             publish folder and security headers
 tests/
 ```
 
 ## Install and run
 
-Requires **Node.js 22.13 or newer**.
+Requires **Node.js 22.13 or newer** and the [Netlify CLI](https://docs.netlify.com/cli/get-started/) (`npm install -g netlify-cli`).
 
 ```bash
 git clone https://github.com/Abdul-Rehman295/focusflow.git
 cd focusflow
+npm install
 npm start
 ```
 
-Open http://127.0.0.1:3000 and create an account. There is nothing to `npm install`.
+The first time, create the tables in the local database from a second terminal while `npm start` is running:
 
-Node may print a warning that SQLite is experimental. The app works; the warning comes from Node itself.
+```bash
+netlify db migrations apply
+```
+
+Then open the address the CLI prints and create an account.
 
 ## Configuration
 
-Copy `.env.example` to `.env` to change settings. All are optional.
-
 | Variable | Default | Purpose |
 |---|---|---|
-| `PORT` | `3000` | Port to listen on |
-| `HOST` | `127.0.0.1` | Set `0.0.0.0` on a hosting platform |
-| `DATABASE_PATH` | `./data/focusflow.db` | Where data is stored |
-| `NODE_ENV` | (unset) | `production` requires HTTPS for the session cookie |
-| `TRUST_PROXY` | `false` | Read the visitor's IP from your reverse proxy |
 | `ALLOW_SIGNUP` | `true` | `false` closes registration |
+
+Set it as an environment variable on the Netlify project, then redeploy. Locally, copy `.env.example` to `.env`.
 
 ## Development
 
 ```bash
-npm run dev      # restart on file changes
+npm start        # run locally with Netlify Dev
 npm test         # API and logic tests
-npm run backup   # copy the database to data/backups/
 ```
 
 ## Backend and database
 
-The database file and its tables are created on first start.
+Tables are defined in `netlify/database/migrations/`. Netlify applies new migrations on each deploy.
 
 | Table | Holds |
 |---|---|
 | `users` | email, password hash, name, avatar, preferences |
 | `auth_sessions` | hashed session tokens and expiry |
+| `auth_attempts` | hashed counters for the password rate limit |
 | `records` | each user's data, keyed by user, collection and id |
 
 Collections in `records`: `lists`, `tasks`, `habits`, `habitLogs`, `sessions`, `goals`, `journal`. Their fields are defined in `server/schema.js`. XP, streaks and achievements are calculated from these records, not stored.
@@ -142,26 +144,20 @@ Collections in `records`: `lists`, `tasks`, `habits`, `habitLogs`, `sessions`, `
 
 ## Deployment
 
-FocusFlow needs a host that runs a long-lived Node process and **keeps files on disk**, such as a VPS, or a platform service with a persistent volume. Static and serverless hosting (GitHub Pages, Netlify, Vercel) will not work as it stands.
+Connect the repository to Netlify. `netlify.toml` holds the settings, and there is no build command. Netlify creates the database and its tables on deploy. Deploy previews use their own copy of the database.
 
-1. Install Node 22.13 or newer and clone the repository.
-2. Set `NODE_ENV=production`, `HOST=0.0.0.0` (or keep `127.0.0.1` behind a proxy on the same machine) and point `DATABASE_PATH` at persistent storage.
-3. Put it behind HTTPS, and set `TRUST_PROXY=true` if a reverse proxy forwards requests.
-4. Keep it running with your platform's process manager.
-5. Schedule `npm run backup` and copy the backups elsewhere.
-
-Run one instance only: SQLite and the rate limiter are local to the process.
+Each person can download and restore their own data under Settings. Restoring accepts files up to 5.5 MB.
 
 ## Security
 
 - Every query is limited to the signed-in user; the client never chooses whose data it reads.
 - Passwords are salted and hashed with scrypt. Session tokens are stored hashed.
-- Cookies are `HttpOnly` and `SameSite=Strict`, and `Secure` in production.
+- Cookies are `HttpOnly` and `SameSite=Strict`, and `Secure` over HTTPS.
 - Writes must be JSON from the same origin. Input is validated on the server and escaped in the page.
 - A Content Security Policy blocks third-party and inline scripts.
 - Repeated password attempts are rate limited.
-- The database is **not encrypted**: whoever runs the server can read it.
-- There is no email verification, and sign-up reveals whether an email is already registered. Consider `ALLOW_SIGNUP=false` for a private server.
+- The database is **not end-to-end encrypted**: whoever manages the Netlify project can read it.
+- There is no email verification, and sign-up reveals whether an email is already registered. Consider `ALLOW_SIGNUP=false` for a private site.
 
 ## Known limitations
 
