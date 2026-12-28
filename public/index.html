@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="FocusFlow: tasks, habits, goals and focus. Make Every Day Count.">
+  <title>FocusFlow</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <noscript>FocusFlow needs JavaScript.</noscript>
+  <div id="auth" class="auth"><p class="loading">Loading FocusFlow…</p></div>
+  <div id="app" class="app" hidden>
+    <aside>
+      <div class="brand"><span class="logo">◎ FocusFlow</span><small id="workspaceName"></small></div>
+      <nav aria-label="Main"></nav>
+      <div class="side-foot">
+        <a id="timerPill" class="pill" href="#focus" hidden></a>
+        <span id="me"></span>
+        <span id="saveState" role="status" data-state="saved">All changes saved</span>
+        <button class="link" data-act="help">Keyboard shortcuts</button>
+      </div>
+    </aside>
+    <main id="main" tabindex="-1"></main>
+  </div>
+  <dialog id="dialog"></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="vendor/Sortable.min.js"></script>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
