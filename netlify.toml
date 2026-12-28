@@ -1,0 +1,13 @@
+[build]
+  publish = "public"
+
+[dev]
+  framework = "#static"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    # app.netlify.com is allowed to frame the site so deploy previews show in the Netlify dashboard.
+    Content-Security-Policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self' https://app.netlify.com; form-action 'self'"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "same-origin"

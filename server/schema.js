@@ -6,7 +6,7 @@ const fail = (field) => { throw new Invalid(`Invalid value for "${field}"`); };
 const str = (max, { min = 0, def } = {}) => (v, f) => {
   if (v === undefined && def !== undefined) return def;
   if (typeof v !== 'string') fail(f);
-  const s = v.trim();
+  const s = v.replaceAll('\0', '').trim(); // Postgres text cannot hold NUL
   if (s.length < min || s.length > max) fail(f);
   return s;
 };
